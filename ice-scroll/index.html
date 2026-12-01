@@ -1,0 +1,873 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Northblock — Ice Scroll</title>
+<meta name="description" content="Scroll-driven WebGL scene: an ice-block dome in a snowfield that drifts apart into glass rings and a frosted figure, framed by a scrambling monospace HUD.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;800&family=Rubik+Mono+One&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --fog: #949eae;
+    --ink: #f5f8fc;
+    --ink-dim: rgba(245, 248, 252, .62);
+    --line: rgba(245, 248, 252, .55);
+    --pad: clamp(16px, 4.2vw, 64px);
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    background: var(--fog);
+    color: var(--ink);
+    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    -webkit-font-smoothing: antialiased;
+  }
+  body { overflow-x: hidden; }
+  #gl { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  .track { height: 520vh; }            /* scroll distance that drives the scene */
+
+  /* ---------- overlays ---------- */
+  .vignette, .grain { position: fixed; inset: 0; pointer-events: none; }
+  .vignette { background: radial-gradient(120% 90% at 50% 45%, transparent 55%, rgba(40, 48, 62, .38) 100%); }
+  .grain { opacity: .09; mix-blend-mode: overlay; overflow: hidden; }
+  .grain::before {
+    content: ""; position: absolute; inset: -50%;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='220' height='220'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+    animation: grain .9s steps(6) infinite;
+  }
+  @keyframes grain {
+    0% { transform: translate(0, 0); } 20% { transform: translate(-6%, 4%); }
+    40% { transform: translate(5%, -7%); } 60% { transform: translate(-3%, 8%); }
+    80% { transform: translate(7%, 2%); } 100% { transform: translate(0, 0); }
+  }
+
+  /* ---------- HUD ---------- */
+  .hud {
+    position: fixed; inset: 0; pointer-events: none;
+    font-size: 11.5px; line-height: 1.32; letter-spacing: .01em;
+    text-shadow: 0 0 14px rgba(52, 62, 80, .55);
+  }
+  .hud .tl { position: absolute; top: var(--pad); left: var(--pad); }
+  .hud .tr { position: absolute; top: var(--pad); right: var(--pad); text-align: right; max-width: 24ch; }
+  .hud .bl { position: absolute; bottom: var(--pad); left: var(--pad); }
+  .hud .br { position: absolute; bottom: var(--pad); right: var(--pad); text-align: right; color: var(--ink-dim); }
+  .hud .rail { position: absolute; right: var(--pad); top: 50%; transform: translateY(-50%); display: grid; gap: 10px; justify-items: end; }
+
+  .mark {
+    font-family: "Rubik Mono One", "JetBrains Mono", monospace;
+    font-size: clamp(26px, 3.1vw, 44px); line-height: 1; letter-spacing: -.02em;
+    margin: 0 0 12px; font-weight: 400;
+    text-shadow: 0 0 22px rgba(255, 255, 255, .35), 0 0 2px rgba(255, 255, 255, .6);
+  }
+  .meta { white-space: pre-line; }
+  .kicker { color: var(--ink); margin-bottom: 14px; font-weight: 600; }
+  .body { white-space: pre-line; font-weight: 800; font-size: 12.5px; line-height: 1.18; }
+  .scroll-hint { white-space: pre-line; margin-bottom: 18px; }
+  .sound {
+    pointer-events: auto; cursor: pointer; background: none; border: 0; padding: 0;
+    color: var(--ink); font: inherit; display: inline-flex; align-items: center; gap: 8px;
+    text-shadow: inherit;
+  }
+  .sound:focus-visible { outline: 1px dashed var(--ink); outline-offset: 4px; }
+  .sound svg { width: 14px; height: 14px; }
+  .sound .wave { opacity: 0; transition: opacity .3s; }
+  .sound[aria-pressed="true"] .wave { opacity: 1; }
+  .sound[aria-pressed="true"] .mute { opacity: 0; }
+
+  .tick { display: flex; align-items: center; gap: 10px; color: var(--ink-dim); transition: color .4s; }
+  .tick b { display: block; height: 1px; width: 14px; background: currentColor; transition: width .5s cubic-bezier(.2, .8, .2, 1); }
+  .tick.on { color: var(--ink); }
+  .tick.on b { width: 34px; }
+
+  /* projected 3D markers */
+  .markers { position: fixed; inset: 0; pointer-events: none; }
+  .markers svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+  .markers line { stroke: var(--line); stroke-width: 1; }
+  .mk {
+    position: absolute; left: 0; top: 0; font-size: 10.5px; font-weight: 600; color: var(--ink);
+    white-space: nowrap; will-change: transform, opacity;
+    text-shadow: 0 0 10px rgba(60, 74, 98, .6);
+  }
+  .mk i {
+    position: absolute; left: -5px; top: -5px; width: 10px; height: 10px; font-style: normal;
+  }
+  .mk i::before, .mk i::after { content: ""; position: absolute; background: var(--ink); }
+  .mk i::before { left: 4.5px; top: 0; width: 1px; height: 10px; }
+  .mk i::after { top: 4.5px; left: 0; height: 1px; width: 10px; }
+  .mk span { position: absolute; left: 9px; top: -16px; }
+
+  .cursor-tag {
+    position: fixed; left: 0; top: 0; pointer-events: none; font-size: 10.5px;
+    padding: 3px 6px; border: 1px solid var(--line); background: rgba(150, 162, 182, .25);
+    backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
+    opacity: 0; transition: opacity .2s; white-space: nowrap;
+  }
+
+  /* loader */
+  .loader {
+    position: fixed; inset: 0; display: grid; place-items: center; z-index: 10;
+    background: var(--fog); transition: opacity 1.2s ease, visibility 1.2s;
+    font-size: 12px; letter-spacing: .08em;
+  }
+  .loader.done { opacity: 0; visibility: hidden; }
+  .loader .bar { width: 160px; height: 1px; background: rgba(255, 255, 255, .3); margin-top: 12px; overflow: hidden; }
+  .loader .bar i { display: block; height: 100%; width: 0; background: var(--ink); }
+
+  @media (max-width: 720px) {
+    .hud { font-size: 10.5px; }
+    .hud .tr { top: auto; bottom: calc(var(--pad) + 64px); max-width: 21ch; }
+    .hud .rail { top: auto; bottom: var(--pad); transform: none; grid-auto-flow: column; gap: 12px; align-items: center; }
+    .tick { gap: 6px; } .tick b { width: 8px; } .tick.on b { width: 22px; }
+    .hud .br { display: none; }
+    .body { font-size: 11.5px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .grain::before { animation: none; }
+  }
+</style>
+</head>
+<body>
+<canvas id="gl" aria-hidden="true"></canvas>
+<div class="track" aria-hidden="true"></div>
+
+<div class="markers" aria-hidden="true"><svg></svg></div>
+<div class="vignette"></div>
+<div class="grain"></div>
+
+<div class="hud">
+  <div class="tl">
+    <h1 class="mark">NORTHBLOCK</h1>
+    <div class="meta" data-scramble>// Copyright © 2026
+Northblock, Inc.
+All Rights Reserved.</div>
+  </div>
+
+  <section class="tr" aria-live="polite">
+    <div class="kicker" id="kicker">////// Manifesto</div>
+    <div class="body" id="body"></div>
+  </section>
+
+  <nav class="rail" aria-label="Sections" id="rail"></nav>
+
+  <div class="bl">
+    <div class="scroll-hint" data-scramble>Scroll down to
+discover.</div>
+    <button class="sound" id="sound" aria-pressed="false">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3">
+        <path d="M2 6h3l4-3v10l-4-3H2z" fill="currentColor" stroke="none"/>
+        <path class="mute" d="M11 6l4 4M15 6l-4 4"/>
+        <path class="wave" d="M11.2 5.5a3.5 3.5 0 0 1 0 5M13 3.8a6 6 0 0 1 0 8.4"/>
+      </svg>
+      <span id="soundLabel">Sound: Off</span>
+    </button>
+  </div>
+
+  <div class="br" id="coords"></div>
+</div>
+
+<div class="cursor-tag" id="tag"></div>
+
+<div class="loader" id="loader">
+  <div>
+    <div id="loadText">LOADING 000%</div>
+    <div class="bar"><i id="loadBar"></i></div>
+  </div>
+</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+
+const REDUCED = matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+/* =====================================================================
+   Helpers
+   ===================================================================== */
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const lerp = (a, b, t) => a + (b - a) * t;
+const ss = (a, b, x) => { const t = clamp((x - a) / (b - a)); return t * t * (3 - 2 * t); };
+const easeInOut = t => t < .5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+const easeOutCubic = t => 1 - Math.pow(1 - t, 3);
+const easeOutBack = t => { const c = 1.35; return 1 + (c + 1) * Math.pow(t - 1, 3) + c * Math.pow(t - 1, 2); };
+
+let seed = 7;
+const rand = () => { seed = (seed * 16807) % 2147483647; return (seed - 1) / 2147483646; };
+const rs = () => rand() * 2 - 1;
+
+function hash(x, y) {
+  let h = (Math.imul(x, 374761393) + Math.imul(y, 668265263)) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  h ^= h >>> 16;
+  return (h >>> 0) / 4294967295;
+}
+function vnoise(x, y) {
+  const xi = Math.floor(x), yi = Math.floor(y), xf = x - xi, yf = y - yi;
+  const u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
+  const a = hash(xi, yi), b = hash(xi + 1, yi), c = hash(xi, yi + 1), d = hash(xi + 1, yi + 1);
+  return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+}
+function fbm(x, y, oct = 5) {
+  let s = 0, a = .5, f = 1;
+  for (let i = 0; i < oct; i++) { s += a * vnoise(x * f, y * f); f *= 2.03; a *= .5; }
+  return s;
+}
+function ridged(x, y) {
+  let s = 0, a = .5, f = 1;
+  for (let i = 0; i < 5; i++) { const n = 1 - Math.abs(vnoise(x * f, y * f) * 2 - 1); s += a * n * n; f *= 2.1; a *= .5; }
+  return s;
+}
+
+/* ---------- tileable frost texture (bump + roughness), generated on a canvas ---------- */
+function frostTexture(size = 256, P = 8) {
+  const tn = (x, y, p) => {
+    const xi = Math.floor(x), yi = Math.floor(y), xf = x - xi, yf = y - yi;
+    const u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf), w = i => ((i % p) + p) % p;
+    const a = hash(w(xi), w(yi)), b = hash(w(xi + 1), w(yi)), c = hash(w(xi), w(yi + 1)), d = hash(w(xi + 1), w(yi + 1));
+    return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+  };
+  const c = document.createElement('canvas'); c.width = c.height = size;
+  const g = c.getContext('2d'), img = g.createImageData(size, size);
+  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+    let n = 0, a = .55, f = 1;
+    for (let o = 0; o < 5; o++) { n += a * tn(x / size * P * f, y / size * P * f, P * f); a *= .5; f *= 2; }
+    const speck = hash(x * 7 + 3, y * 13 + 1) > .985 ? .25 : 0;
+    const v = clamp(n * .9 + speck) * 255;
+    const i = (y * size + x) * 4;
+    img.data[i] = img.data[i + 1] = img.data[i + 2] = v; img.data[i + 3] = 255;
+  }
+  g.putImageData(img, 0, 0);
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  return t;
+}
+
+/* ---------- text scramble (the HUD "decode" effect) ---------- */
+const GLYPHS = '!<>-_\\/[]{}=+*^?#%&ABCDEFGHJKLMNPRSTUVXYZ0123456789';
+function scramble(el, text, duration = 900) {
+  if (el._scr) cancelAnimationFrame(el._scr);
+  if (REDUCED) { el.textContent = text; return; }
+  const chars = [...text];
+  const t0 = performance.now();
+  const reveal = chars.map((_, i) => (i / chars.length) * .6 * duration + rand() * .4 * duration);
+  const start = reveal.map(r => Math.max(0, r - duration * .45));
+  const tick = now => {
+    const t = now - t0;
+    let out = '';
+    for (let i = 0; i < chars.length; i++) {
+      const c = chars[i];
+      if (c === '\n' || c === ' ') { out += c; continue; }
+      if (t >= reveal[i]) out += c;
+      else if (t >= start[i]) out += GLYPHS[(Math.random() * GLYPHS.length) | 0];
+      else out += ' ';
+    }
+    el.textContent = out;
+    if (t < duration + 50) el._scr = requestAnimationFrame(tick);
+    else { el.textContent = text; el._scr = null; }
+  };
+  el._scr = requestAnimationFrame(tick);
+}
+
+/* =====================================================================
+   Renderer / scene
+   ===================================================================== */
+const canvas = document.getElementById('gl');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.75));
+renderer.setSize(innerWidth, innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = .92;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+const FOG = new THREE.Color('#949eae');
+const scene = new THREE.Scene();
+scene.background = FOG.clone();
+scene.fog = new THREE.FogExp2(FOG.clone(), 0.03);
+
+const pmrem = new THREE.PMREMGenerator(renderer);
+scene.environment = pmrem.fromScene(new RoomEnvironment(renderer), 0.04).texture;
+
+const camera = new THREE.PerspectiveCamera(38, innerWidth / innerHeight, 0.1, 400);
+
+// lights
+scene.add(new THREE.HemisphereLight(0xdde5f1, 0x535c6c, .6));
+const sun = new THREE.DirectionalLight(0xeef2fb, 1.35);
+sun.position.set(-9, 14, 8);
+sun.castShadow = true;
+sun.shadow.mapSize.set(1536, 1536);
+Object.assign(sun.shadow.camera, { left: -10, right: 10, top: 10, bottom: -10, near: 1, far: 50 });
+sun.shadow.bias = -0.0004;
+sun.shadow.normalBias = 0.03;
+scene.add(sun);
+
+/* =====================================================================
+   Terrain — fbm snowfield, ridged mountains at the sides, flattened
+   pads where the three "stations" sit.
+   ===================================================================== */
+const STATIONS = [
+  { x: 0, z: 0, r0: 4.6, r1: 10, h: 0 },      // dome
+  { x: 0, z: -34, r0: 3, r1: 12, h: -0.4 },   // rings
+  { x: 0, z: -68, r0: 2.6, r1: 9, h: 0 },     // figure
+];
+function height(x, z) {
+  const side = ss(9, 48, Math.abs(x)) + ss(-95, -140, z) * .8;
+  let h = (fbm(x * .09, z * .09) - .5) * 1.8
+        + (fbm(x * .03 + 11, z * .03 - 7, 4) - .45) * 4 * ss(6, 26, Math.abs(x))
+        + side * ridged(x * .032, z * .032) * 26;
+  for (const s of STATIONS) {
+    const d = Math.hypot(x - s.x, z - s.z);
+    h = lerp(s.h + (fbm(x * .4, z * .4, 3) - .5) * .12, h, ss(s.r0, s.r1, d));
+  }
+  return h;
+}
+{
+  const geo = new THREE.PlaneGeometry(280, 300, 320, 340);
+  geo.rotateX(-Math.PI / 2);
+  geo.translate(0, 0, -45);
+  const p = geo.attributes.position;
+  for (let i = 0; i < p.count; i++) p.setY(i, height(p.getX(i), p.getZ(i)));
+  geo.computeVertexNormals();
+  const n = geo.attributes.normal;
+  const col = new Float32Array(p.count * 3);
+  const snow = new THREE.Color('#c4cbd7'), rock = new THREE.Color('#5d6574'), tmp = new THREE.Color();
+  for (let i = 0; i < p.count; i++) {
+    const slope = 1 - n.getY(i);
+    const speck = fbm(p.getX(i) * .7, p.getZ(i) * .7, 3);
+    tmp.copy(snow).lerp(rock, clamp(ss(.18, .55, slope) * .9 + (speck - .5) * .25));
+    col.set([tmp.r, tmp.g, tmp.b], i * 3);
+  }
+  geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  const gTex = frostTexture(256, 8); gTex.repeat.set(90, 90);
+  const ground = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: .96, metalness: 0, envMapIntensity: .18, bumpMap: gTex, bumpScale: 1.2 }));
+  ground.receiveShadow = true;
+  scene.add(ground);
+}
+
+/* =====================================================================
+   Station 1 — the ice-block dome
+   ===================================================================== */
+const dome = new THREE.Group();
+scene.add(dome);
+
+const R = 2.95, ROW_H = .55, DEPTH = .56;
+const DOOR = Math.PI / 2 - .9;  // doorway faces the camera's second stop
+const iceTex = frostTexture(256, 6);
+const iceMat = new THREE.MeshStandardMaterial({
+  color: '#a3afc2', roughness: .62, metalness: 0, envMapIntensity: .5,
+  bumpMap: iceTex, bumpScale: 2.2, roughnessMap: iceTex,
+});
+const blocks = [];
+const dummy = new THREE.Object3D();
+const origin = new THREE.Vector3();
+
+function addBlock(geo, pos, row, idx) {
+  const m = new THREE.Mesh(geo, iceMat);
+  dummy.position.copy(pos);
+  dummy.lookAt(origin);
+  dummy.rotateX(rs() * .07); dummy.rotateY(rs() * .07); dummy.rotateZ(rs() * .09);
+  m.castShadow = true; m.receiveShadow = true;
+  const s = .93 + rand() * .07;
+  m.scale.set(s * (.95 + rand() * .08), s * (.92 + rand() * .1), s * (.9 + rand() * .2));
+  const home = pos.clone().add(new THREE.Vector3(rs(), rs(), rs()).multiplyScalar(.025));
+  const out = pos.clone().setY(pos.y * .35).normalize();
+  m.userData = {
+    id: idx, row,
+    home, homeQ: dummy.quaternion.clone(),
+    out,                                   // radial direction for the explode + hover pop
+    spin: new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(rs(), rs(), rs()).normalize(), (.6 + rand()) * 1.4),
+    fly: .6 + rand() * 1.5, lift: rand() * 1.1 - .1,
+    phase: rand() * Math.PI * 2,
+    delay: row * .13 + rand() * .35,
+    dropQ: new THREE.Quaternion().setFromEuler(new THREE.Euler(rs() * 2, rs() * 2, rs() * 2)),
+    hover: 0, hoverT: 0,
+  };
+  m.position.copy(home); m.quaternion.copy(dummy.quaternion);
+  dome.add(m); blocks.push(m);
+}
+{
+  let idx = 1;
+  for (let k = 0; ; k++) {
+    const phi = (k + .5) * ROW_H / R;
+    if (phi > 1.42) break;
+    const r = R * Math.cos(phi), y = R * Math.sin(phi);
+    const n = Math.max(3, Math.round(2 * Math.PI * r / .86));
+    const w = (2 * Math.PI * r / n) * .885;
+    const geo = new RoundedBoxGeometry(w, ROW_H * .86, DEPTH, 2, .075);
+    const off = rand() * Math.PI * 2 * (k % 2 ? 1 : 0) + (k % 2) * Math.PI / n;
+    for (let i = 0; i < n; i++) {
+      const th = off + i / n * Math.PI * 2;
+      const dA = Math.atan2(Math.sin(th - DOOR), Math.cos(th - DOOR));
+      if (k < 3 && Math.abs(dA) < .34) continue;  // doorway
+      addBlock(geo, new THREE.Vector3(r * Math.cos(th), y, r * Math.sin(th)), k, idx++);
+    }
+  }
+  addBlock(new RoundedBoxGeometry(.95, .95, DEPTH, 2, .09), new THREE.Vector3(0, R, 0), 9, idx++);
+}
+
+// glowing core that leaks through the joints, plus the light that spills on the snow
+const coreMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(2.2, 2.35, 2.7), fog: false });
+const core = new THREE.Mesh(new THREE.SphereGeometry(2.52, 48, 24, 0, Math.PI * 2, 0, Math.PI / 2), coreMat);
+dome.add(core);
+const coreLight = new THREE.PointLight(0xe8f0ff, 26, 14, 1.6);
+coreLight.position.set(0, 1.1, 0);
+dome.add(coreLight);
+
+/* =====================================================================
+   Station 2 — translucent rings
+   ===================================================================== */
+const glass = new THREE.MeshPhysicalMaterial({
+  color: '#e4ecf8', roughness: .1, metalness: 0, transmission: 1, thickness: .7, ior: 1.31,
+  iridescence: .55, iridescenceIOR: 1.25, clearcoat: 1, clearcoatRoughness: .08,
+  envMapIntensity: 1.2, attenuationColor: new THREE.Color('#b9cbe6'), attenuationDistance: 2.5,
+});
+const ringGroup = new THREE.Group();
+ringGroup.position.set(0, 6, -34);
+scene.add(ringGroup);
+const rings = [];
+[[1.05, .2], [1.75, .11], [2.45, .24], [3.25, .08], [4.15, .16]].forEach(([rad, tube], i) => {
+  const m = new THREE.Mesh(new THREE.TorusGeometry(rad, tube, 32, 160), glass);
+  m.userData = { rad, axis: new THREE.Vector3(rs(), rs(), rs()).normalize(), speed: (.12 + rand() * .2) * (i % 2 ? -1 : 1), i };
+  m.rotation.set(rs() * .5, rs() * .5, 0);
+  ringGroup.add(m); rings.push(m);
+});
+const lenses = [];
+for (let i = 0; i < 3; i++) {
+  const m = new THREE.Mesh(new THREE.SphereGeometry(.75 - i * .15, 48, 24).scale(1, 1, .2), glass);
+  m.userData = { a: i / 3 * Math.PI * 2 + .6, d: 5.2 + i * .5, y: rs() * 1.2 };
+  ringGroup.add(m); lenses.push(m);
+}
+const ringCore = new THREE.Mesh(new THREE.IcosahedronGeometry(.32, 4), new THREE.MeshBasicMaterial({ color: new THREE.Color(3, 3.1, 3.4) }));
+ringGroup.add(ringCore);
+const ringLight = new THREE.PointLight(0xdfe9ff, 18, 16, 1.6);
+ringGroup.add(ringLight);
+
+/* =====================================================================
+   Station 3 — a frosted figure
+   ===================================================================== */
+const frost = new THREE.MeshPhysicalMaterial({
+  color: '#bcc8da', roughness: .55, metalness: 0, transmission: 1, thickness: 1.6, ior: 1.3,
+  envMapIntensity: 1, clearcoat: .4, clearcoatRoughness: .5,
+});
+const figure = new THREE.Group();
+figure.position.set(0, 0, -68);
+scene.add(figure);
+// lathe profile: wide hem, narrow waist, rounded shoulders — reads as a cloaked figure
+const prof = [[0, 0], [.8, 0], [.9, .12], [.93, .55], [.86, 1.15], [.76, 1.75], [.74, 2.08], [.62, 2.38], [.34, 2.56], [0, 2.6]]
+  .map(([x, y]) => new THREE.Vector2(x, y));
+const body = new THREE.Mesh(new THREE.LatheGeometry(new THREE.SplineCurve(prof).getPoints(60), 96), frost);
+body.position.y = .05; body.castShadow = true;
+const head = new THREE.Group(); head.position.y = 3.2;
+const headMesh = new THREE.Mesh(new THREE.SphereGeometry(.72, 64, 48), frost);
+headMesh.scale.set(1, .96, .94);
+const visor = new THREE.Mesh(new THREE.CapsuleGeometry(.09, .62, 6, 16), new THREE.MeshBasicMaterial({ color: new THREE.Color(1.8, 1.95, 2.3) }));
+visor.rotation.z = Math.PI / 2; visor.position.set(0, .06, .64);
+head.add(headMesh, visor);
+const halo = new THREE.Mesh(new THREE.TorusGeometry(.62, .035, 16, 96), new THREE.MeshBasicMaterial({ color: new THREE.Color(2.2, 2.4, 2.8) }));
+halo.rotation.x = Math.PI / 2; halo.position.y = 4.25;
+const heart = new THREE.Mesh(new THREE.SphereGeometry(.3, 32, 16), new THREE.MeshBasicMaterial({ color: new THREE.Color(1.5, 1.65, 1.95) }));
+heart.position.y = 1.55;
+const arms = [-1, 1].map(side => {
+  const a = new THREE.Mesh(new THREE.CapsuleGeometry(.17, .95, 8, 24), frost);
+  a.position.set(side * .86, 1.75, .05); a.rotation.z = side * .32;
+  a.userData.side = side;
+  return a;
+});
+figure.add(body, head, halo, heart, ...arms);
+const figLight = new THREE.PointLight(0xe6eeff, 5, 9, 1.6); figLight.position.y = 1.8; figure.add(figLight);
+const shards = [];
+for (let i = 0; i < 7; i++) {
+  const m = new THREE.Mesh(new THREE.OctahedronGeometry(.16 + rand() * .2, 0), frost);
+  m.scale.y = 1.8;
+  m.userData = { a: i / 7 * Math.PI * 2, d: 2.1 + rand() * 1.1, y: 1 + rand() * 2.8, s: .25 + rand() * .3 };
+  figure.add(m); shards.push(m);
+}
+
+/* =====================================================================
+   Snow — GPU-wrapped particle box that follows the camera
+   ===================================================================== */
+const SNOW = REDUCED ? 1200 : 4200;
+const snowGeo = new THREE.BufferGeometry();
+{
+  const pos = new Float32Array(SNOW * 3), rnd = new Float32Array(SNOW);
+  for (let i = 0; i < SNOW; i++) {
+    pos.set([rs() * 15, rs() * 9, rs() * 15], i * 3);
+    rnd[i] = rand();
+  }
+  snowGeo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  snowGeo.setAttribute('aRand', new THREE.BufferAttribute(rnd, 1));
+}
+const snowMat = new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false,
+  uniforms: { uTime: { value: 0 }, uCam: { value: new THREE.Vector3() }, uPR: { value: renderer.getPixelRatio() }, uSpeed: { value: REDUCED ? .3 : 1 } },
+  vertexShader: /* glsl */`
+    uniform float uTime, uPR, uSpeed; uniform vec3 uCam;
+    attribute float aRand; varying float vA;
+    void main() {
+      vec3 box = vec3(30., 18., 30.);
+      float t = uTime * uSpeed;
+      vec3 p = position;
+      p.y -= t * (.35 + aRand * .55);
+      p.x += t * .45 + sin(t * .7 + aRand * 40.) * .5;
+      p.z += cos(t * .5 + aRand * 20.) * .35;
+      p = mod(p - uCam + box * .5, box) - box * .5 + uCam;
+      vec4 mv = modelViewMatrix * vec4(p, 1.);
+      gl_Position = projectionMatrix * mv;
+      gl_PointSize = (1.2 + aRand * 2.6) * uPR * (9. / -mv.z);
+      vA = smoothstep(26., 3., -mv.z) * smoothstep(.3, 1.6, -mv.z) * (.45 + aRand * .55);
+    }`,
+  fragmentShader: /* glsl */`
+    varying float vA;
+    void main() {
+      float d = length(gl_PointCoord - .5);
+      if (d > .5) discard;
+      gl_FragColor = vec4(vec3(1.), smoothstep(.5, .05, d) * vA);
+    }`,
+});
+const snow = new THREE.Points(snowGeo, snowMat);
+snow.frustumCulled = false;
+scene.add(snow);
+
+/* =====================================================================
+   Post
+   ===================================================================== */
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), .75, .55, 1.0);
+composer.addPass(bloom);
+composer.addPass(new OutputPass());
+
+/* =====================================================================
+   Camera path — 4 stops, each "holds" while you read, then glides on.
+   ===================================================================== */
+const STOPS = [
+  { pos: [0.4, 2.2, 11.6], tgt: [0, 1.45, 0] },
+  { pos: [10.6, 5.6, 10.2], tgt: [0, 2.1, 0] },
+  { pos: [2.2, 6.6, -23.5], tgt: [0, 6, -34] },
+  { pos: [-1.6, 3.4, -59.8], tgt: [0, 2.35, -68] },
+].map(s => ({ pos: new THREE.Vector3(...s.pos), tgt: new THREE.Vector3(...s.tgt) }));
+
+const SECTIONS = [
+  { kicker: '////// Manifesto', body: 'We build small,\ndurable things\nfor cold places.\nOne block at a\ntime, by hand,\nfor the long\nwinter ahead.' },
+  { kicker: '////// Method', body: 'Pull it apart.\nEvery piece is\nload-bearing.\nNothing here is\ndecorative unless\nit can also\nhold weight.' },
+  { kicker: '////// Portfolio', body: 'R.01  Halo\nR.02  Meridian\nR.03  Driftglass\nR.04  Polar Index\nR.05  Whiteout' },
+  { kicker: '////// Contact', body: 'Come in from\nthe cold.\n\nhello@example.com' },
+];
+
+/* =====================================================================
+   HUD: rail, markers, coords, sound
+   ===================================================================== */
+const rail = document.getElementById('rail');
+SECTIONS.forEach((s, i) => {
+  const d = document.createElement('div');
+  d.className = 'tick';
+  d.innerHTML = `<span>${String(i + 1).padStart(2, '0')}</span><b></b>`;
+  rail.appendChild(d);
+});
+const ticks = [...rail.children];
+
+const mkLayer = document.querySelector('.markers');
+const svg = mkLayer.querySelector('svg');
+const markers = [];
+function marker(label, section, getWorld) {
+  const el = document.createElement('div');
+  el.className = 'mk';
+  el.innerHTML = `<i></i><span>${label}</span>`;
+  mkLayer.appendChild(el);
+  const m = { el, label, section, getWorld, x: 0, y: 0, vis: 0, span: el.querySelector('span') };
+  markers.push(m);
+  return m;
+}
+const links = [];
+function link(a, b) {
+  const l = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+  svg.appendChild(l);
+  links.push({ a, b, l });
+}
+const wp = new THREE.Vector3();
+const blockWorld = b => () => b.getWorldPosition(wp).clone();
+
+// pick two neighbouring blocks on the camera-facing side for the "20 — 19" style tag
+const front = blocks.filter(b => b.userData.row === 2)
+  .sort((a, b) => Math.abs(Math.atan2(a.userData.home.z, a.userData.home.x) - 1.15) - Math.abs(Math.atan2(b.userData.home.z, b.userData.home.x) - 1.15));
+const mA = marker(String(front[0].userData.id), 0, blockWorld(front[0]));
+const mB = marker(String(front[1].userData.id), 0, blockWorld(front[1]));
+link(mA, mB);
+marker('APEX  2.95m', 0, blockWorld(blocks[blocks.length - 1]));
+
+const flyers = [blocks[5], blocks[31], blocks[58], blocks[77]].filter(Boolean);
+const fm = flyers.map(b => marker(`BLK-${String(b.userData.id).padStart(3, '0')}`, 1, blockWorld(b)));
+link(fm[0], fm[1]); link(fm[2], fm[3]);
+marker('CORE  6500K', 1, () => core.getWorldPosition(wp).clone().add(new THREE.Vector3(0, 1.2, 0)));
+
+const ringMk = rings.map((r, i) => marker(`R.0${i + 1}`, 2, () => r.localToWorld(wp.set(r.userData.rad, 0, 0)).clone()));
+link(ringMk[1], ringMk[3]);
+marker('HEAD', 3, () => head.getWorldPosition(wp).clone().add(new THREE.Vector3(.8, .3, 0)));
+const coreMk = marker('CORE  −31°C', 3, () => heart.getWorldPosition(wp).clone().add(new THREE.Vector3(-1.2, 0, 0)));
+const shardMk = marker('SHARD.04', 3, () => shards[3].getWorldPosition(wp).clone());
+link(coreMk, shardMk);
+
+const coordsEl = document.getElementById('coords');
+const kickerEl = document.getElementById('kicker');
+const bodyEl = document.getElementById('body');
+const tagEl = document.getElementById('tag');
+
+// wind audio, synthesized — nothing to download
+const soundBtn = document.getElementById('sound');
+const soundLabel = document.getElementById('soundLabel');
+let actx, windGain;
+function initAudio() {
+  actx = new (window.AudioContext || window.webkitAudioContext)();
+  const len = actx.sampleRate * 6, buf = actx.createBuffer(2, len, actx.sampleRate);
+  for (let c = 0; c < 2; c++) {
+    const d = buf.getChannelData(c); let last = 0;
+    for (let i = 0; i < len; i++) { last = (last + .02 * (Math.random() * 2 - 1)) / 1.02; d[i] = last * 3.2; }
+  }
+  const src = actx.createBufferSource(); src.buffer = buf; src.loop = true;
+  const lp = actx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 520; lp.Q.value = 1.4;
+  const lfo = actx.createOscillator(); lfo.frequency.value = .07;
+  const lfoAmt = actx.createGain(); lfoAmt.gain.value = 320;
+  lfo.connect(lfoAmt).connect(lp.frequency);
+  windGain = actx.createGain(); windGain.gain.value = 0;
+  src.connect(lp).connect(windGain).connect(actx.destination);
+  src.start(); lfo.start();
+}
+soundBtn.addEventListener('click', () => {
+  if (!actx) initAudio();
+  const on = soundBtn.getAttribute('aria-pressed') !== 'true';
+  soundBtn.setAttribute('aria-pressed', on);
+  actx.resume();
+  windGain.gain.cancelScheduledValues(actx.currentTime);
+  windGain.gain.setTargetAtTime(on ? .5 : 0, actx.currentTime, .4);
+  scramble(soundLabel, on ? 'Sound: On' : 'Sound: Off', 500);
+});
+soundBtn.addEventListener('mouseenter', () => scramble(soundLabel, soundLabel.textContent.includes('On') ? 'Sound: On' : 'Sound: Off', 450));
+
+/* =====================================================================
+   Input
+   ===================================================================== */
+const mouse = new THREE.Vector2(), mouseS = new THREE.Vector2();
+let pointerPx = { x: -999, y: -999 };
+addEventListener('pointermove', e => {
+  mouse.set(e.clientX / innerWidth * 2 - 1, -(e.clientY / innerHeight) * 2 + 1);
+  pointerPx = { x: e.clientX, y: e.clientY };
+});
+const raycaster = new THREE.Raycaster();
+let hovered = null;
+
+let scrollT = 0, scrollS = 0;
+const readScroll = () => {
+  const max = document.documentElement.scrollHeight - innerHeight;
+  scrollT = max > 0 ? scrollY / max : 0;
+};
+addEventListener('scroll', readScroll, { passive: true });
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+  composer.setSize(innerWidth, innerHeight);
+  bloom.resolution.set(innerWidth, innerHeight);
+});
+camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+
+/* =====================================================================
+   Intro / loader
+   ===================================================================== */
+let introStart = Infinity;
+{
+  const lt = document.getElementById('loadText'), lb = document.getElementById('loadBar'), loader = document.getElementById('loader');
+  const t0 = performance.now(), D = REDUCED ? 200 : 1500;
+  const step = now => {
+    const p = clamp((now - t0) / D);
+    const e = easeInOut(p);
+    lt.textContent = 'LOADING ' + String(Math.round(e * 100)).padStart(3, '0') + '%';
+    lb.style.width = (e * 100) + '%';
+    if (p < 1) requestAnimationFrame(step);
+    else {
+      loader.classList.add('done');
+      introStart = performance.now() / 1000;
+      document.querySelectorAll('[data-scramble]').forEach((el, i) => setTimeout(() => scramble(el, el.textContent, 1100), 250 + i * 180));
+      setTimeout(() => setSection(0, true), 700);
+    }
+  };
+  requestAnimationFrame(step);
+}
+
+let activeSection = -1;
+function setSection(i, force) {
+  if (i === activeSection && !force) return;
+  activeSection = i;
+  scramble(kickerEl, SECTIONS[i].kicker, 600);
+  scramble(bodyEl, SECTIONS[i].body, 1100);
+  ticks.forEach((t, j) => t.classList.toggle('on', j === i));
+}
+
+/* =====================================================================
+   Frame loop
+   ===================================================================== */
+const clock = new THREE.Clock();
+const camPos = new THREE.Vector3(), camTgt = new THREE.Vector3();
+const vA = new THREE.Vector3(), vB = new THREE.Vector3(), q = new THREE.Quaternion();
+const I = new THREE.Quaternion();
+const lookTarget = new THREE.Vector3();
+readScroll();
+scrollS = scrollT;
+
+function frame() {
+  const dt = Math.min(clock.getDelta(), .05);
+  const time = clock.elapsedTime;
+  scrollS = lerp(scrollS, scrollT, 1 - Math.pow(.0009, dt));   // inertial scroll
+  mouseS.lerp(mouse, 1 - Math.pow(.02, dt));
+
+  const s = scrollS * (STOPS.length - 1);
+  const seg = Math.min(STOPS.length - 2, Math.floor(s));
+  const local = s - seg;
+  const e = easeInOut(clamp((local - .12) / .76));   // hold at each stop
+  const A = STOPS[seg], B = STOPS[seg + 1];
+
+  camPos.lerpVectors(A.pos, B.pos, e);
+  camTgt.lerpVectors(A.tgt, B.tgt, e);
+  // portrait screens: pull back so the subject still fits
+  const fit = camera.aspect < 1.2 ? Math.min(2.3, 1.2 / camera.aspect) : 1;
+  vA.subVectors(camPos, camTgt).multiplyScalar(fit);
+  camPos.copy(camTgt).add(vA);
+  // idle drift + mouse parallax
+  camPos.x += Math.sin(time * .21) * .18 + mouseS.x * .55;
+  camPos.y += Math.sin(time * .17) * .08 + mouseS.y * .3;
+  camera.position.copy(camPos);
+  camera.lookAt(camTgt);
+
+  // whiteout between distant stations hides the cut
+  const white = Math.exp(-Math.pow((s - 1.5) / .2, 2)) + Math.exp(-Math.pow((s - 2.5) / .2, 2));
+  scene.fog.density = .03 + white * .09;
+
+  /* ---- dome ---- */
+  const tIntro = REDUCED ? 99 : (introStart === Infinity ? -1 : performance.now() / 1000 - introStart);
+  const explode = ss(.12, .95, s) * (1 - ss(2.2, 2.6, s) * .2);
+  // hover
+  hovered = null;
+  if (s < 1.4 && pointerPx.x > -999) {
+    raycaster.setFromCamera(mouse, camera);
+    const hit = raycaster.intersectObjects(blocks, false)[0];
+    if (hit) hovered = hit.object;
+  }
+  for (const b of blocks) {
+    const u = b.userData;
+    const ti = clamp((tIntro - u.delay) / 1.15);
+    const drop = 1 - easeOutBack(ti);
+    u.hover = lerp(u.hover, b === hovered ? 1 : 0, 1 - Math.pow(.001, dt));
+    vA.copy(u.out).multiplyScalar(explode * u.fly + u.hover * .28);
+    vA.y += explode * u.lift + Math.sin(time * .9 + u.phase) * .07 * explode + drop * (7 + u.delay * 3);
+    b.position.copy(u.home).add(vA);
+    q.copy(I).slerp(u.spin, explode * (.8 + .2 * Math.sin(time * .4 + u.phase)));
+    b.quaternion.copy(u.homeQ).premultiply(q);
+    if (drop > .001) b.quaternion.slerp(u.dropQ, Math.min(1, drop));
+    b.visible = ti > 0;
+  }
+  const flicker = 1 + Math.sin(time * 7.3) * .02 + Math.sin(time * 2.1) * .03;
+  coreLight.intensity = (11 + explode * 9) * flicker * clamp(tIntro / 1.6);
+  coreMat.color.setRGB(2.2, 2.35, 2.7).multiplyScalar((.25 + .75 * clamp(tIntro / 1.8)) * flicker);
+  core.scale.setScalar(1 - explode * .62);
+  dome.visible = s < 1.9;
+  ringGroup.visible = s > 1.1 && s < 2.9;
+  figure.visible = s > 2.1;
+
+  /* ---- rings ---- */
+  const ringLocal = clamp(s - 1.2, 0, 1.6);
+  rings.forEach((r, i) => {
+    const u = r.userData;
+    r.rotateOnAxis(u.axis, u.speed * dt * (1 + ringLocal));
+    r.position.z = (i - 2) * (.15 + ss(1.6, 2.2, s) * .55) * (1 - ss(2.4, 3, s) * .5);
+    r.position.y = Math.sin(time * .6 + i) * .08;
+  });
+  lenses.forEach((l, i) => {
+    const u = l.userData, a = u.a + time * .12;
+    l.position.set(Math.cos(a) * u.d, u.y + Math.sin(time * .5 + i) * .3, Math.sin(a) * u.d * .5);
+    l.lookAt(camera.position);
+  });
+  ringCore.scale.setScalar(1 + Math.sin(time * 2) * .06);
+
+  /* ---- figure ---- */
+  body.position.y = .05 + Math.sin(time * 1.1) * .03;
+  heart.position.y = 1.55 + Math.sin(time * 1.1) * .03;
+  heart.scale.setScalar(1 + Math.sin(time * 2.4) * .08);
+  head.position.y = 3.2 + Math.sin(time * 1.1 - .4) * .05;
+  lookTarget.set(camera.position.x + mouseS.x * 4, camera.position.y + mouseS.y * 2.5, camera.position.z);
+  lookTarget.sub(figure.position).sub(head.position);   // figure is never rotated
+  const yaw = clamp(Math.atan2(lookTarget.x, lookTarget.z), -.7, .7);
+  const pitch = clamp(-Math.atan2(lookTarget.y, Math.hypot(lookTarget.x, lookTarget.z)), -.4, .4);
+  head.rotation.y = lerp(head.rotation.y, yaw, 1 - Math.pow(.05, dt));
+  head.rotation.x = lerp(head.rotation.x, pitch, 1 - Math.pow(.05, dt));
+  arms.forEach(a => { a.rotation.z = a.userData.side * (.3 + Math.sin(time * 1.1 + a.userData.side) * .05); a.position.y = 1.75 + Math.sin(time * 1.1) * .03; });
+  halo.position.y = head.position.y + 1 + Math.sin(time * 1.3) * .06;
+  halo.rotation.z = time * .3;
+  shards.forEach((m, i) => {
+    const u = m.userData, a = u.a + time * u.s;
+    m.position.set(Math.cos(a) * u.d, u.y + Math.sin(time * .8 + i) * .2, Math.sin(a) * u.d);
+    m.rotation.set(time * .7 + i, time * .5, 0);
+  });
+
+  /* ---- snow ---- */
+  snowMat.uniforms.uTime.value = time;
+  snowMat.uniforms.uCam.value.copy(camera.position);
+
+  composer.render();
+
+  /* ---- HUD ---- */
+  setSection(Math.round(clamp(s, 0, SECTIONS.length - 1)));
+  const showHud = introStart < Infinity ? clamp((performance.now() / 1000 - introStart - .6) / .8) : 0;
+  for (const m of markers) {
+    const p = m.getWorld().project(camera);
+    const behind = p.z > 1;
+    m.x = (p.x * .5 + .5) * innerWidth;
+    m.y = (-p.y * .5 + .5) * innerHeight;
+    const target = behind ? 0 : clamp(1 - Math.abs(s - m.section) * 2.6) * showHud;
+    if (target > .5 && m.vis <= .5) scramble(m.span, m.label, 500);
+    m.vis = lerp(m.vis, target, 1 - Math.pow(.004, dt));
+    if (target === 0 && m.vis < .03) m.vis = 0;
+    m.el.style.opacity = m.vis.toFixed(3);
+    m.el.style.transform = `translate3d(${m.x.toFixed(1)}px, ${m.y.toFixed(1)}px, 0)`;
+  }
+  for (const k of links) {
+    const o = Math.min(k.a.vis, k.b.vis);
+    k.l.setAttribute('x1', k.a.x); k.l.setAttribute('y1', k.a.y);
+    k.l.setAttribute('x2', k.b.x); k.l.setAttribute('y2', k.b.y);
+    k.l.style.opacity = o.toFixed(3);
+  }
+  coordsEl.textContent =
+    `X ${camPos.x.toFixed(2).padStart(7)}  Y ${camPos.y.toFixed(2).padStart(6)}  Z ${camPos.z.toFixed(2).padStart(7)}\n` +
+    `78°13′N  15°38′E   ${String(Math.round(scrollS * 100)).padStart(3, '0')}%`;
+  coordsEl.style.whiteSpace = 'pre';
+
+  if (hovered) {
+    tagEl.style.opacity = 1;
+    tagEl.style.transform = `translate3d(${pointerPx.x + 14}px, ${pointerPx.y + 14}px, 0)`;
+    const label = `BLK-${String(hovered.userData.id).padStart(3, '0')} / ROW ${hovered.userData.row}`;
+    if (tagEl.dataset.id !== label) { tagEl.dataset.id = label; scramble(tagEl, label, 380); }
+    document.body.style.cursor = 'crosshair';
+  } else {
+    tagEl.style.opacity = 0; tagEl.dataset.id = '';
+    document.body.style.cursor = '';
+  }
+
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
